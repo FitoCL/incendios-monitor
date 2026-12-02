@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <meta name="admin-required" content="{{ 'true' if admin_required else 'false' }}">
+  <meta name="igm-mapserver" content="{{ igm_mapserver }}">
+  <title>CONAF Fire Monitor — Monitoreo de Incendios Forestales en Tiempo Real</title>
+  <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='logo.svg', v='1') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='vendor/leaflet/leaflet.css', v='1') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='vendor/fontawesome/css/all.min.css', v='1') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='14') }}">
+</head>
+<body>
+  <header class="navbar">
+    <div class="nav-brand">
+      <img src="{{ url_for('static', filename='logo.svg', v='1') }}" alt="CONAF Fire Monitor" class="brand-logo-svg" width="36" height="36">
+      <div>
+        <h1>CONAF Fire Monitor</h1>
+        <span class="subtitle">Monitoreo de incendios forestales en tiempo real · CONAF / SIDCO / GEPRIF / FIRMS</span>
+      </div>
+    </div>
+
+    <div class="chile-clock" id="chile-clock" title="Hora oficial de Chile (America/Santiago)">
+      <div class="chile-clock-time" id="chile-clock-time">--:--:--</div>
+      <div class="chile-clock-date" id="chile-clock-date">--/--/----</div>
+    </div>
+
+    <div class="nav-actions">
+      <button id="btn-email-alerts" class="btn btn-hud-slate" type="button" title="Suscribirse a alertas por correo electrónico">
+        <i class="fa-solid fa-envelope"></i>
+        <span>Correo</span>
+      </button>
+      <button id="btn-firms-pred" class="btn btn-hud-amber" type="button" title="Ver Modelo Predictivo NASA FIRMS (probabilidad de siniestro)">
+        <i class="fa-solid fa-satellite-dish"></i>
+        <span>Predictivo FIRMS</span>
+        <span id="nav-firms-prob" class="count-pill">--%</span>
+      </button>
+      <button id="btn-history" class="btn btn-hud-slate" type="button" title="Ver Historial de Alertas y Resumen Nacional SIDCO">
+        <i class="fa-solid fa-clock-rotate-left"></i>
+        <span>Historial &amp; SIDCO</span>
+        <span id="history-badge" class="count-pill">0</span>
+      </button>
+      <div class="live-pill" id="live-pill" role="button" tabindex="0" style="cursor:pointer;" title="Ver estado de salud de las 6 fuentes CONAF / SIDCO / FIRMS">
+        <span class="live-indicator"></span>
+        <span id="sync-status">Conectando...</span>
+      </div>
+      <button id="btn-sound" class="btn btn-icon active" type="button" title="Activar/silenciar alertas sonoras (Web Audio)" aria-pressed="true">
+        <i class="fa-solid fa-bell"></i>
+      </button>
+      <button id="btn-notify" class="btn btn-icon" type="button" title="Activar notificaciones del navegador" aria-pressed="false">
+        <i class="fa-solid fa-tower-broadcast"></i>
+      </button>
+    </div>
+  </header>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <div id="notify-prompt-banner" class="notify-prompt-banner hidden" role="region" aria-label="Autorización de notificaciones">
+    <div class="notify-prompt-text">
+      <i class="fa-solid fa-tower-broadcast"></i>
+      <span><strong>Alertas de escritorio desactivadas:</strong> autoriza las notificaciones del navegador para recibir avisos inmediatos ante incendios críticos en combate.</span>
+    </div>
+    <div class="notify-prompt-actions">
+      <button id="btn-notify-allow" class="btn btn-primary" type="button">Activar notificaciones</button>
+      <button id="btn-notify-dismiss" class="btn btn-hud-slate" type="button">Ahora no</button>
+    </div>
+  </div>
+
+  <section class="kpi-banner">
+    <div class="kpi-card kpi-critico" data-kpi-filter="combate" role="button" tabindex="0" title="Filtrar incendios En combate">
+      <div class="kpi-icon red"><i class="fa-solid fa-fire-flame-curved"></i></div>
+      <div class="kpi-data">
+        <div class="kpi-value" id="kpi-combate">--</div>
+        <div class="kpi-label">En combate</div>
+        <div class="kpi-sub" id="kpi-combate-sub">Prioridad crítica</div>
+      </div>
+    </div>
+
+    <div class="kpi-card" data-kpi-filter="trayecto" role="button" tabindex="0" title="Filtrar incendios En trayecto o Bajo observación">
+      <div class="kpi-icon amber"><i class="fa-solid fa-truck-fast"></i></div>
+      <div class="kpi-data">
+        <div class="kpi-value" id="kpi-trayecto">--</div>
+        <div class="kpi-label">Trayecto / Obs.</div>
+        <div class="kpi-sub" id="kpi-trayecto-sub">Despacho activo</div>
+      </div>
+    </div>
+
+    <div class="kpi-card" data-kpi-filter="controlados" role="button" tabindex="0" title="Filtrar incendios Controlados">
+      <div class="kpi-icon cyan"><i class="fa-solid fa-shield-halved"></i></div>
+      <div class="kpi-data">
+        <div class="kpi-value" id="kpi-controlados">--</div>
+        <div class="kpi-label">Controlados</div>
+        <div class="kpi-sub" id="kpi-controlados-sub">En liquidación</div>
+      </div>
+    </div>
+
+    <div class="kpi-card" data-kpi-filter="extinguidos" role="button" tabindex="0" title="Filtrar incendios Extinguidos de la temporada">
+      <div class="kpi-icon emerald"><i class="fa-solid fa-circle-check"></i></div>
+      <div class="kpi-data">
+        <div class="kpi-value" id="kpi-extinguidos">--</div>
+        <div class="kpi-label">Extinguidos</div>
+        <div class="kpi-sub" id="kpi-extinguidos-sub">Temporada 2026-27</div>
+      </div>
+    </div>
+
+    <div class="kpi-card" data-kpi-filter="all" role="button" tabindex="0" title="Ver todos los incendios de la temporada">
+      <div class="kpi-icon orange"><i class="fa-solid fa-layer-group"></i></div>
+      <div class="kpi-data">
+        <div class="kpi-value" id="kpi-superficie">--</div>
+        <div class="kpi-label">Superficie (ha)</div>
+        <div class="kpi-sub" id="kpi-superficie-sub">Hoy: -- ha</div>
+      </div>
+    </div>
+
+    <div class="kpi-card" id="kpi-card-firms" role="button" tabindex="0" title="Abrir Modelo Predictivo NASA FIRMS (probabilidad más alta activa)">
+      <div class="kpi-icon violet" id="kpi-firms-icon"><i class="fa-solid fa-satellite-dish"></i></div>
+      <div class="kpi-data">
+        <div class="kpi-value" id="kpi-firms">--%</div>
+        <div class="kpi-label">Predictivo FIRMS</div>
+        <div class="kpi-sub" id="kpi-firms-sub">-- focos · En línea</div>
+      </div>
+    </div>
+
+    <div class="kpi-card kpi-static" title="Última sincronización exitosa del caché CONAF (intervalo 5 min)">
+      <div class="kpi-icon slate"><i class="fa-solid fa-clock-rotate-left"></i></div>
+      <div class="kpi-data">
+        <div class="kpi-value small" id="kpi-sync-time">--:--:--</div>
+        <div class="kpi-label">Última sincronización exitosa</div>
+        <div class="kpi-sub" id="kpi-sync-sub">Caché CONAF · 5 min</div>
+      </div>
+    </div>
+  </section>
+
+  <main class="dashboard-layout">
+    <section class="map-container">
+      <div class="map-toolbar">
+        <div class="filter-group">
+          <label for="select-region"><i class="fa-solid fa-location-dot"></i> Región:</label>
+          <select id="select-region" class="form-select">
+            <option value="all" selected>Todas las regiones</option>
+            {% for codigo, nombre in regiones %}
+            <option value="{{ codigo }}">{{ '%02d' % (codigo|int) }} - {{ nombre }}</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <div class="filter-group">
+          <span><i class="fa-solid fa-fire"></i> Vista:</span>
+          <div class="pill-filters" id="estado-pills">
+            <button class="pill" type="button" data-estado="activos">Activos</button>
+            <button class="pill" type="button" data-estado="all">Temporada</button>
+            <button class="pill active" type="button" data-estado="combate">Combate</button>
+            <button class="pill" type="button" data-estado="extinguidos">Extinguidos</button>
+          </div>
+        </div>
+
+        <div class="filter-group">
+          <span><i class="fa-solid fa-layer-group"></i> Capas:</span>
+          <div class="pill-filters" id="layer-toggles">
+            <button class="pill layer-pill" type="button" data-layer="firms" title="Focos de calor satelitales NASA FIRMS"><i class="fa-solid fa-satellite"></i> FIRMS</button>
+            <button class="pill layer-pill" type="button" data-layer="perimetros" title="Polígonos Perimetro_final CONAF"><i class="fa-solid fa-draw-polygon"></i> Perímetros</button>
+            <button class="pill layer-pill" type="button" data-layer="boton_rojo" title="Alertas Botón Rojo (Ignición >=70% y viento >=20 km/h)"><i class="fa-solid fa-circle-radiation"></i> Botón Rojo</button>
+            <button class="pill layer-pill" type="button" data-layer="puntos_inicio" title="Puntos de inicio de siniestros"><i class="fa-solid fa-crosshairs"></i> P. Inicio</button>
+            <button class="pill layer-pill active" type="button" data-layer="igm" title="Servicio Cartográfico IGM / SIDCO MapServer"><i class="fa-solid fa-map"></i> IGM</button>
+          </div>
+        </div>
+
+        <div class="filter-group">
+          <label for="select-basemap"><i class="fa-solid fa-moon"></i></label>
+          <select id="select-basemap" class="form-select" aria-label="Estilo de mapa base">
+            <option value="google_hybrid" selected>Satelital + Calles (Google)</option>
+            <option value="sat">Satelital + Calles (Esri)</option>
+            <option value="dark_osm">Oscuro Detallado (OSM)</option>
+            <option value="esri_dark">Oscuro (Esri Dark)</option>
+            <option value="topo">Topográfico (Esri)</option>
+            <option value="light">Claro (OSM)</option>
+          </select>
+        </div>
+
+        <div class="filter-group search-group">
+          <i class="fa-solid fa-magnifying-glass search-icon"></i>
+          <input type="search" id="search-input" maxlength="60" autocomplete="off"
+                 placeholder="Buscar incendio, comuna o región..." class="search-input">
+          <div id="search-suggestions" class="search-suggestions hidden" role="listbox"></div>
+        </div>
+      </div>
+
+      <div id="map" role="application" aria-label="Mapa de incendios forestales en Chile"></div>
+      <div id="map-loading" class="map-loading hidden"><i class="fa-solid fa-spinner fa-spin"></i> Sincronizando datos de CONAF...</div>
+
+      <div class="map-br-stack">
+        <button id="btn-sync" class="btn btn-primary map-sync-btn" type="button" title="Forzar actualización de caché CONAF">
+          <i class="fa-solid fa-arrows-rotate" id="sync-spinner"></i> Actualizar CONAF
+        </button>
+
+        <div class="map-legend">
+          <div class="legend-item"><span class="legend-dot dot-combate"></span> En combate</div>
+          <div class="legend-item"><span class="legend-dot dot-trayecto"></span> Trayecto / Obs.</div>
+          <div class="legend-item"><span class="legend-dot dot-controlado"></span> Controlado</div>
+          <div class="legend-item"><span class="legend-dot dot-extinguido"></span> Extinguido</div>
+          <div class="legend-item"><span class="legend-dot dot-firms"></span> Foco FIRMS</div>
+          <div class="legend-item"><span class="legend-dot dot-boton"></span> Botón Rojo</div>
+        </div>
+      </div>
+
+      <div class="map-warning-banner" role="note">
+        <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>
+        <span>Fuente oficial: CONAF / SIDCO / GEPRIF / NASA FIRMS / IGM (caché cada 5 min). Este panel no reemplaza las alertas de SENAPRED ni de las autoridades.</span>
+      </div>
+    </section>
+
+    <aside class="sidebar-panel">
+      <div class="panel-tabs" role="tablist">
+        <button class="tab-btn active" type="button" role="tab" data-tab="tab-alertas">
+          <i class="fa-solid fa-triangle-exclamation"></i> Alertas (<span id="alert-counter">0</span>)
+        </button>
+        <button class="tab-btn" type="button" role="tab" data-tab="tab-incendios">
+          <i class="fa-solid fa-fire"></i> Incendios (<span id="fire-counter">0</span>)
+        </button>
+        <button class="tab-btn" type="button" role="tab" data-tab="tab-sidco">
+          <i class="fa-solid fa-table-list"></i> Hoy
+        </button>
+      </div>
+
+      <div id="tab-alertas" class="tab-content active" role="tabpanel">
+        <div class="tab-header">
+          <h3>Alertas activas</h3>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button id="btn-thresholds" class="btn-mini" type="button" style="background:rgba(56,189,248,0.14);color:#7dd3fc;border-color:rgba(56,189,248,0.35);" title="Configurar umbrales de superficie (ha) por región">
+              <i class="fa-solid fa-sliders"></i> Umbrales
+            </button>
+            <span class="badge badge-danger" id="badge-alerts-mode">CONAF + FIRMS</span>
+          </div>
+        </div>
+        <div id="alertas-list" class="scroll-list">
+          <div class="empty-state"><i class="fa-solid fa-shield-halved"></i><p>Cargando alertas...</p></div>
+        </div>
+      </div>
+
+      <div id="tab-incendios" class="tab-content" role="tabpanel">
+        <div class="tab-header">
+          <h3>Ocurrencia georreferenciada</h3>
+          <span id="filtered-count" class="badge">0</span>
+        </div>
+        <div id="incendios-list" class="scroll-list"></div>
+      </div>
+
+      <div id="tab-sidco" class="tab-content" role="tabpanel">
+        <div class="tab-header">
+          <h3>Reporte del día (SIDCO)</h3>
+          <button id="btn-open-national-inline" class="btn-mini" type="button">Ver Quinquenio</button>
+        </div>
+        <div class="sidco-stamp" id="sidco-stamp">Actualización SIDCO: --</div>
+        <div id="sidco-day-list" class="scroll-list"></div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Modal Inspector HUD -->
+  <div id="modal-inspector" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card hud-inspector">
+      <div id="modal-accent-bar" class="inspector-accent accent-combate"></div>
+      <div class="inspector-header">
+        <div>
+          <span id="modal-badge" class="status-badge">Estado</span>
+          <h2 id="modal-title">Incendio</h2>
+          <div id="modal-subtitle" class="inspector-subtitle">--</div>
+        </div>
+        <div class="inspector-hero">
+          <div class="hero-metric">
+            <span id="modal-hero-val" class="hero-num">--</span>
+            <span id="modal-hero-unit" class="hero-unit">ha</span>
+          </div>
+          <button id="modal-close" class="btn-close" type="button" aria-label="Cerrar">&times;</button>
+        </div>
+      </div>
+
+      <div class="inspector-actions">
+        <button id="modal-btn-fly" class="hud-pill" type="button"><i class="fa-solid fa-crosshairs"></i> Volar al punto</button>
+        <button id="modal-btn-sat" class="hud-pill" type="button"><i class="fa-solid fa-globe"></i> Google Maps Satelital</button>
+        <button id="modal-btn-copy" class="hud-pill" type="button" style="border-color:rgba(16,185,129,0.5);color:#6ee7b7;"><i class="fa-brands fa-whatsapp"></i> Copiar datos</button>
+      </div>
+
+      <div id="modal-specs" class="spec-grid"></div>
+      <div class="modal-footer-note" id="modal-source">Fuente: CONAF / GEPRIF</div>
+    </div>
+  </div>
+
+  <!-- Modal Historial & Resumen Nacional SIDCO -->
+  <div id="modal-history" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="history-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-top-bar">
+        <div>
+          <h2 id="history-title"><i class="fa-solid fa-clock-rotate-left"></i> Historial de Alertas &amp; Resumen Nacional SIDCO</h2>
+          <div class="modal-sub" id="national-stamp">Registro histórico persistente + reporte oficial CONAF cada 5 minutos</div>
+        </div>
+        <button id="history-close" class="btn-close" type="button" aria-label="Cerrar">&times;</button>
+      </div>
+
+      <div class="modal-tabs" style="align-items:center;flex-wrap:wrap;">
+        <button class="mtab-btn active" type="button" data-ntab="ntab-hist">Historial de Alertas</button>
+        <button class="mtab-btn" type="button" data-ntab="ntab-dia">SIDCO: Reporte del Día</button>
+        <button class="mtab-btn" type="button" data-ntab="ntab-acum">SIDCO: Acumulado vs Quinquenio</button>
+        <button class="mtab-btn" type="button" data-ntab="ntab-mag">SIDCO: Incendios de Magnitud</button>
+      </div>
+
+      <div id="ntab-hist" class="ntab-content active">
+        <div class="history-controls">
+          <select id="history-period" class="form-select">
+            <option value="24h">Últimas 24 horas</option>
+            <option value="7d">Últimos 7 días</option>
+            <option value="30d" selected>Últimos 30 días</option>
+            <option value="90d">Últimos 90 días</option>
+            <option value="365d">Último año</option>
+          </select>
+          <select id="history-level" class="form-select">
+            <option value="ALL" selected>Todos los niveles</option>
+            <option value="CRITICO">Crítico</option>
+            <option value="ADVERTENCIA">Advertencia</option>
+            <option value="PREVENTIVA">Preventiva</option>
+          </select>
+          <button id="btn-export-history" class="btn btn-hud-emerald" type="button">
+            <i class="fa-solid fa-file-excel"></i> Exportar Excel (.xlsx)
+          </button>
+        </div>
+        <div class="table-wrap"><table class="hud-table" id="tbl-history"></table></div>
+      </div>
+
+      <div id="ntab-dia" class="ntab-content">
+        <div class="history-controls">
+          <button class="btn btn-hud-emerald btn-export-sidco-tab" data-sidco-tab="dia" type="button">
+            <i class="fa-solid fa-file-excel"></i> Exportar Reporte del Día (.xlsx)
+          </button>
+        </div>
+        <div class="table-wrap"><table class="hud-table" id="tbl-dia"></table></div>
+      </div>
+
+      <div id="ntab-acum" class="ntab-content">
+        <div class="history-controls">
+          <button class="btn btn-hud-emerald btn-export-sidco-tab" data-sidco-tab="acum" type="button">
+            <i class="fa-solid fa-file-excel"></i> Exportar Acumulado (.xlsx)
+          </button>
+        </div>
+        <div class="table-wrap"><table class="hud-table" id="tbl-acum"></table></div>
+      </div>
+
+      <div id="ntab-mag" class="ntab-content">
+        <div class="history-controls">
+          <button class="btn btn-hud-emerald btn-export-sidco-tab" data-sidco-tab="mag" type="button">
+            <i class="fa-solid fa-file-excel"></i> Exportar Magnitud (.xlsx)
+          </button>
+        </div>
+        <div class="table-wrap"><table class="hud-table" id="tbl-mag"></table></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Modelo Predictivo FIRMS -->
+  <div id="modal-firms-pred" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="firms-pred-title">
+    <div class="modal-card modal-wide">
+      <div class="inspector-accent accent-trayecto" id="firms-pred-accent"></div>
+      <div class="modal-top-bar">
+        <div>
+          <h2 id="firms-pred-title"><i class="fa-solid fa-satellite-dish"></i> Advertencia · Modelo Predictivo NASA FIRMS (Chile)</h2>
+          <div class="modal-sub" id="firms-pred-stamp">Análisis de clústeres térmicos VIIRS + Botón Rojo CONAF</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button id="btn-copy-firms-wa" class="btn btn-hud-emerald" type="button" style="padding:5px 10px;font-size:0.74rem;"><i class="fa-brands fa-whatsapp"></i> Copiar datos</button>
+          <button id="firms-pred-close" class="btn-close" type="button" aria-label="Cerrar">&times;</button>
+        </div>
+      </div>
+      <div class="firms-pred-kpis" style="padding:12px 18px 4px 18px;">
+        <div class="fp-kpi"><strong id="fp-hotspots">--</strong><span>Focos analizados</span></div>
+        <div class="fp-kpi"><strong id="fp-high-risk">--</strong><span>Zonas riesgo &ge;70%</span></div>
+        <div class="fp-kpi"><strong id="fp-max-frp">--</strong><span>FRP máx (MW)</span></div>
+      </div>
+      <div id="firms-pred-list" class="sources-hud-list"></div>
+    </div>
+  </div>
+
+  <!-- Modal Alertas por Correo -->
+  <div id="modal-email" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="email-title">
+    <div class="modal-card">
+      <div class="modal-top-bar">
+        <div>
+          <h2 id="email-title"><i class="fa-solid fa-envelope"></i> Alertas por Correo Electrónico</h2>
+          <div class="modal-sub">Suscripción multi-usuario con verificación y cooldown anti-spam</div>
+        </div>
+        <button id="email-close" class="btn-close" type="button" aria-label="Cerrar">&times;</button>
+      </div>
+      <div style="padding:16px 18px;display:flex;flex-direction:column;gap:12px;overflow-y:auto;">
+        <div class="filter-group" style="flex-direction:column;align-items:stretch;">
+          <label for="email-input">Correo electrónico:</label>
+          <div style="display:flex;gap:8px;">
+            <input type="email" id="email-input" class="search-input" style="padding-left:10px;" placeholder="usuario@dominio.cl">
+            <button id="btn-email-check" class="btn btn-hud-slate" type="button">Consultar</button>
+          </div>
+        </div>
+        <div class="filter-group" style="flex-direction:column;align-items:stretch;">
+          <label for="email-region">Región a monitorear:</label>
+          <select id="email-region" class="form-select">
+            <option value="all" selected>Todas las regiones</option>
+            {% for codigo, nombre in regiones %}
+            <option value="{{ codigo }}">{{ '%02d' % (codigo|int) }} - {{ nombre }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="filter-group" style="gap:14px;">
+          <span>Niveles:</span>
+          <label><input type="checkbox" class="email-lvl" value="CRITICO" checked> Crítico</label>
+          <label><input type="checkbox" class="email-lvl" value="ADVERTENCIA" checked> Advertencia</label>
+          <label><input type="checkbox" class="email-lvl" value="PREVENTIVA"> Preventiva</label>
+        </div>
+        <div id="email-status-box" class="modal-sub" style="color:#7dd3fc;"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="btn-email-save" class="btn btn-primary" type="button">Guardar suscripción</button>
+          <button id="btn-email-pause" class="btn btn-hud-amber hidden" type="button">Pausar</button>
+          <button id="btn-email-delete" class="btn btn-hud-slate hidden" type="button">Dar de baja</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Umbrales por Región -->
+  <div id="modal-thresholds" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="thresh-title">
+    <div class="modal-card">
+      <div class="modal-top-bar">
+        <div>
+          <h2 id="thresh-title"><i class="fa-solid fa-sliders"></i> Umbrales de Superficie por Región</h2>
+          <div class="modal-sub">Define hectáreas mínimas para alertas de Advertencia y Crítica</div>
+        </div>
+        <button id="thresh-close" class="btn-close" type="button" aria-label="Cerrar">&times;</button>
+      </div>
+      <div style="padding:16px 18px;display:flex;flex-direction:column;gap:12px;overflow-y:auto;">
+        <div class="filter-group" style="flex-direction:column;align-items:stretch;">
+          <label for="thresh-region">Región:</label>
+          <select id="thresh-region" class="form-select">
+            {% for codigo, nombre in regiones %}
+            <option value="{{ codigo }}">{{ '%02d' % (codigo|int) }} - {{ nombre }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <div class="filter-group" style="flex-direction:column;align-items:stretch;">
+            <label for="thresh-adv">Advertencia (ha):</label>
+            <input type="number" id="thresh-adv" class="search-input" style="padding-left:10px;" min="0" step="0.5" placeholder="5.0">
+          </div>
+          <div class="filter-group" style="flex-direction:column;align-items:stretch;">
+            <label for="thresh-crit">Crítico (ha):</label>
+            <input type="number" id="thresh-crit" class="search-input" style="padding-left:10px;" min="0" step="0.5" placeholder="10.0">
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button id="btn-thresh-save" class="btn btn-primary" type="button">Guardar umbral</button>
+          <button id="btn-thresh-clear" class="btn btn-hud-slate" type="button">Restablecer</button>
+        </div>
+        <div id="thresh-list" class="modal-sub"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Salud de Fuentes -->
+  <div id="modal-sources" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sources-title">
+    <div class="modal-card modal-sources-hud">
+      <div class="inspector-accent accent-controlado"></div>
+      <div class="modal-top-bar">
+        <div>
+          <h2 id="sources-title"><i class="fa-solid fa-heart-pulse" style="color:#38bdf8;"></i> Estado de Fuentes en Tiempo Real</h2>
+          <div class="modal-sub" id="sources-sync-stamp">Última sincronización: --</div>
+        </div>
+        <button id="sources-close" class="btn-close" type="button" aria-label="Cerrar">&times;</button>
+      </div>
+      <div id="sources-list" class="sources-hud-list"></div>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='vendor/leaflet/leaflet.js', v='1') }}"></script>
+  <script src="{{ url_for('static', filename='app.js', v='25') }}"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+data/.csrf_token
+data/.email_key
+data/.firms_key
+data/email_config.json
+data/cache.json
+data/layers_cache.json
+data/alerts_history.json
+data/incendios.db*
+data/.tmp_*
