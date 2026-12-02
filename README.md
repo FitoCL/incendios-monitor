@@ -4,6 +4,8 @@ Aplicación web de monitoreo de incendios forestales y alertas en tiempo real pa
 
 > **Aviso importante:** Esta web es una herramienta informativa y **no reemplaza las alertas de SENAPRED ni de las autoridades**. Ante riesgo real, prioriza siempre los canales oficiales de emergencia.
 
+![Interfaz Obsidian HUD de CONAF Fire Monitor](docs/captura_interfaz.png)
+
 ---
 
 ## Características principales (`v1.0.0`)
