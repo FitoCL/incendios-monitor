@@ -316,11 +316,43 @@
             <option value="365d">Último año</option>
           </select>
           <select id="history-level" class="form-select">
-            <option value="ALL" selected>Todos los niveles</option>
-            <option value="CRITICO">Crítico</option>
-            <option value="ADVERTENCIA">Advertencia</option>
-            <option value="PREVENTIVA">Preventiva</option>
+            <option value="ALL" selected>Todos los estados</option>
+            <option value="EN COMBATE">En combate</option>
+            <option value="EN TRAYECTO">En trayecto</option>
+            <option value="BAJO OBSERVACION">Bajo observación</option>
+            <option value="CONTROLADO">Controlado</option>
+            <option value="EXTINGUIDO">Extinguido</option>
           </select>
+          <select id="history-day" class="form-select" title="Filtrar por día del mes">
+            <option value="">Todos los días</option>
+          </select>
+          <select id="history-month" class="form-select" title="Filtrar por mes">
+            <option value="" selected>Todos los meses</option>
+            <option value="1">Enero</option>
+            <option value="2">Febrero</option>
+            <option value="3">Marzo</option>
+            <option value="4">Abril</option>
+            <option value="5">Mayo</option>
+            <option value="6">Junio</option>
+            <option value="7">Julio</option>
+            <option value="8">Agosto</option>
+            <option value="9">Septiembre</option>
+            <option value="10">Octubre</option>
+            <option value="11">Noviembre</option>
+            <option value="12">Diciembre</option>
+          </select>
+          <select id="history-year" class="form-select" title="Filtrar por año">
+            <option value="" selected>Todos los años</option>
+            <option value="2026">2026</option>
+            <option value="2025">2025</option>
+          </select>
+          <select id="history-region" class="form-select" title="Filtrar por región">
+            <option value="all" selected>Todas las regiones</option>
+            {% for codigo, nombre in regiones %}
+            <option value="{{ codigo }}">{{ '%02d' % (codigo|int) }} - {{ nombre }}</option>
+            {% endfor %}
+          </select>
+          <input type="search" id="history-comuna" class="form-select" placeholder="Comuna..." maxlength="40" title="Filtrar por comuna">
           <button id="btn-export-history" class="btn btn-hud-emerald" type="button">
             <i class="fa-solid fa-file-excel"></i> Exportar Excel (.xlsx)
           </button>
@@ -477,6 +509,6 @@
   </div>
 
   <script src="{{ url_for('static', filename='vendor/leaflet/leaflet.js', v='1') }}"></script>
-  <script src="{{ url_for('static', filename='app.js', v='25') }}"></script>
+  <script src="{{ url_for('static', filename='app.js', v='29') }}"></script>
 </body>
 </html>

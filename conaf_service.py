@@ -11,10 +11,13 @@ Responsabilidades:
 
 from __future__ import annotations
 
+import html as html_lib
 import io
 import json
 import logging
+import math
 import os
+import subprocess
 import tempfile
 import threading
 import time
@@ -923,28 +926,113 @@ class ConafMonitorService:
         with self._lock:
             return list(self.alertas)
 
-    def get_alerts_history(self, periodo: str = "30d", nivel: str | None = None) -> list[dict[str, Any]]:
+    def get_alerts_history(
+        self,
+        periodo: str = "30d",
+        nivel: str | None = None,
+        dia: str | None = None,
+        mes: str | None = None,
+        anio: str | None = None,
+        region: str | None = None,
+        comuna: str | None = None,
+    ) -> list[dict[str, Any]]:
         days_map = {"24h": 1, "7d": 7, "30d": 30, "90d": 90, "365d": 365}
         cutoff = _now_chile() - timedelta(days=days_map.get(periodo, 30))
+        estado_alias = {
+            "CRITICO": "En combate",
+            "EN COMBATE": "En combate",
+            "ADVERTENCIA": "En trayecto",
+            "EN TRAYECTO": "En trayecto",
+            "PREVENTIVA": "Bajo observación",
+            "BAJO OBSERVACION": "Bajo observación",
+            "CONTROLADO": "Controlado",
+            "EXTINGUIDO": "Extinguido",
+        }
+        target_estado = estado_alias.get(nivel.upper()) if nivel else None
+
         with self._lock:
-            control_map = {str(f.get("id")): (f.get("f_control_cl") or "--") for f in self.incendios}
-            out = []
+            fire_map = {str(f.get("id")): f for f in self.incendios}
+            seen_fire_ids: set[str] = set()
+            combined: list[dict[str, Any]] = []
+
             for item in self.alerts_history:
-                if nivel and item.get("nivel") != nivel:
-                    continue
-                try:
-                    dt = datetime.fromisoformat(item["timestamp_iso"])
-                    if dt < cutoff:
-                        continue
-                except (KeyError, ValueError):
-                    pass
                 enriched = dict(item)
                 fid = str(item.get("fire_id") or "")
-                if fid and fid in control_map:
-                    enriched["f_control_cl"] = control_map[fid]
+                if fid:
+                    seen_fire_ids.add(fid)
+                if fid and fid in fire_map:
+                    fobj = fire_map[fid]
+                    enriched["f_control_cl"] = fobj.get("f_control_cl") or "--"
+                    if fobj.get("estado"):
+                        enriched["estado"] = fobj["estado"]
+                    if fobj.get("f_inicio_iso"):
+                        enriched["timestamp_iso"] = fobj["f_inicio_iso"]
+                        enriched["fecha_cl"] = fobj.get("f_inicio_cl") or enriched.get("fecha_cl")
                 else:
                     enriched.setdefault("f_control_cl", "--")
+                combined.append(enriched)
+
+            # Incluir todos los incendios registrados de la temporada (SQLite/caché CONAF) que no estaban en alerts_history
+            for fobj in self.incendios:
+                fid = str(fobj.get("id") or "")
+                if not fid or fid in seen_fire_ids:
+                    continue
+                seen_fire_ids.add(fid)
+                ts_iso = fobj.get("f_inicio_iso") or ""
+                if not ts_iso:
+                    continue
+                est = fobj.get("estado") or "Sin estado"
+                sup = float(fobj.get("sup_total") or 0.0)
+                nivel = "CRITICO" if est == "En combate" else ("ADVERTENCIA" if est == "En trayecto" else "PREVENTIVA")
+                combined.append({
+                    "timestamp_iso": ts_iso,
+                    "fecha_cl": fobj.get("f_inicio_cl") or "--",
+                    "nivel": nivel,
+                    "titulo": fobj.get("nombre") or "Sin nombre",
+                    "estado": est,
+                    "f_control_cl": fobj.get("f_control_cl") or "--",
+                    "region": fobj.get("region") or "",
+                    "comuna": fobj.get("comuna") or "",
+                    "superficie_ha": sup,
+                    "detalle": f"{est} · {sup:.2f} ha · Ámbito {fobj.get('ambito') or 'CONAF'}",
+                    "fire_id": fid,
+                })
+
+            out = []
+            for enriched in combined:
+                if target_estado:
+                    est_val = (enriched.get("estado") or "").strip().lower()
+                    if est_val != target_estado.lower():
+                        continue
+
+                if region and region != "all":
+                    reg_target = REGIONES.get(region, region).strip().lower()
+                    reg_val = (enriched.get("region") or "").strip().lower()
+                    if reg_target not in reg_val and reg_val != region.lower():
+                        continue
+
+                if comuna:
+                    com_val = (enriched.get("comuna") or "").strip().lower()
+                    if comuna.strip().lower() not in com_val:
+                        continue
+
+                try:
+                    dt = datetime.fromisoformat(enriched["timestamp_iso"])
+                    if not dia and not mes and not anio and dt < cutoff:
+                        continue
+                    if dia and dt.day != int(dia):
+                        continue
+                    if mes and dt.month != int(mes):
+                        continue
+                    if anio and dt.year != int(anio):
+                        continue
+                except (KeyError, ValueError):
+                    if dia or mes or anio:
+                        continue
+
                 out.append(enriched)
+
+            out.sort(key=lambda x: x.get("timestamp_iso") or "", reverse=True)
             return out
 
     def get_layer(self, name: str, region: str = "all") -> dict[str, Any]:
@@ -1046,8 +1134,243 @@ class ConafMonitorService:
         rows.append(["TOTAL NACIONAL", td.get("total", 0), td.get("bajo_observacion", 0), td.get("en_combate", 0), td.get("controlado", 0), td.get("extinguido_hoy", 0), td.get("superficie_ha", 0.0)])
         return build_xlsx_bytes("SIDCO Reporte Dia", headers, rows)
 
-    def export_alerts_history_xlsx(self, periodo: str = "30d", nivel: str | None = None) -> bytes:
-        items = self.get_alerts_history(periodo=periodo, nivel=nivel)
+    @staticmethod
+    def _find_headless_browser() -> str | None:
+        candidates = (
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        )
+        for path in candidates:
+            if os.path.exists(path):
+                return path
+        return None
+
+    def build_fire_ficha_pdf(self, fire_id: str) -> bytes | None:
+        """Genera una ficha PDF oficial del siniestro SIDCO/CONAF usando Edge/Chrome headless."""
+        with self._lock:
+            fire = next((dict(f) for f in self.incendios if str(f.get("id")) == str(fire_id)), None)
+            if not fire:
+                hist = next((h for h in self.alerts_history if str(h.get("fire_id") or "") == str(fire_id)), None)
+                if not hist:
+                    return None
+                fire = {
+                    "id": fire_id,
+                    "nombre": hist.get("titulo") or "Sin nombre",
+                    "estado": hist.get("estado") or "--",
+                    "sup_total": hist.get("superficie_ha") or 0.0,
+                    "region": hist.get("region") or "--",
+                    "provincia": "--",
+                    "comuna": hist.get("comuna") or "--",
+                    "ambito": "CONAF",
+                    "f_inicio_cl": hist.get("fecha_cl") or "--",
+                    "f_control_cl": "--",
+                    "f_extincion_cl": "--",
+                    "lat": None,
+                    "lon": None,
+                    "fuente": "CONAF / SIDCO (Historial)",
+                }
+
+            nombre_up = str(fire.get("nombre") or "").strip().upper()
+            perim = next(
+                (
+                    ft.get("properties") or {}
+                    for ft in (self.perimetros_fc.get("features") or [])
+                    if nombre_up and nombre_up in str((ft.get("properties") or {}).get("id_if") or "").upper()
+                ),
+                None,
+            )
+            inicio_pt = next(
+                (
+                    ft.get("properties") or {}
+                    for ft in (self.puntos_inicio_fc.get("features") or [])
+                    if nombre_up and nombre_up in str((ft.get("properties") or {}).get("id_if") or "").upper()
+                ),
+                None,
+            )
+            reg_sidco = next(
+                (
+                    r for r in (self.ocurrencia.get("reporte_dia") or [])
+                    if str(r.get("region") or "").strip().lower() == str(fire.get("region") or "").strip().lower()
+                ),
+                None,
+            )
+            sidco_stamp = self.ocurrencia.get("fecha_reporte") or "--"
+
+        browser = self._find_headless_browser()
+        if not browser:
+            raise RuntimeError("No se encontró Microsoft Edge ni Google Chrome para generar el PDF.")
+
+        e = lambda v: html_lib.escape(str(v if v not in (None, "") else "--"))
+        sup = float(fire.get("sup_total") or 0.0)
+        radius_m = round(math.sqrt((sup * 10000.0) / math.pi), 1) if sup > 0 else 0.0
+        estado = str(fire.get("estado") or "--")
+        est_low = estado.lower()
+        badge_bg = "#dc2626" if "combate" in est_low else ("#d97706" if "trayecto" in est_low else ("#0284c7" if "control" in est_low else "#059669"))
+
+        lat, lon = fire.get("lat"), fire.get("lon")
+        coords_str = f"{lat}, {lon}" if (lat is not None and lon is not None) else "No informadas"
+        gmaps_url = f"https://www.google.com/maps?q={lat},{lon}&t=k" if (lat is not None and lon is not None) else ""
+        gen_time = _fmt_chile()
+
+        perim_html = ""
+        if perim:
+            perim_html = (
+                "<div class='section'><h3>Datos de Perímetro (GEPRIF)</h3><div class='grid'>"
+                f"<div class='cell'><span>ID Perímetro</span><strong>{e(perim.get('id_if'))}</strong></div>"
+                f"<div class='cell'><span>Superficie Polígono</span><strong>{e(perim.get('superficie_ha'))} ha</strong></div>"
+                f"<div class='cell'><span>Nivel Complejidad</span><strong>{e(perim.get('nivel_complejidad'))}</strong></div>"
+                f"<div class='cell'><span>Patrón Propagación</span><strong>{e(perim.get('patron_propagacion'))}</strong></div>"
+                f"<div class='cell'><span>Fuego de Copas</span><strong>{e(perim.get('fuego_copas'))}</strong></div>"
+                f"<div class='cell'><span>Actualización Perímetro</span><strong>{e(perim.get('fecha_actualizacion'))}</strong></div>"
+                "</div></div>"
+            )
+
+        inicio_html = ""
+        if inicio_pt:
+            inicio_html = (
+                "<div class='section'><h3>Investigación Punto de Inicio</h3><div class='grid'>"
+                f"<div class='cell'><span>Causa Estimada</span><strong>{e(inicio_pt.get('causa_estimada'))}</strong></div>"
+                f"<div class='cell'><span>Predio</span><strong>{e(inicio_pt.get('predio'))}</strong></div>"
+                f"<div class='cell' style='grid-column:span 2'><span>Observaciones</span><strong>{e(inicio_pt.get('observaciones'))}</strong></div>"
+                "</div></div>"
+            )
+
+        sidco_html = ""
+        if reg_sidco:
+            sidco_html = (
+                "<div class='section'><h3>Contexto Regional del Día (SIDCO)</h3>"
+                f"<p class='subnote'>Reporte oficial: {e(sidco_stamp)}</p><div class='grid grid-5'>"
+                f"<div class='cell'><span>Total Día</span><strong>{e(reg_sidco.get('total'))}</strong></div>"
+                f"<div class='cell'><span>En Combate</span><strong>{e(reg_sidco.get('en_combate'))}</strong></div>"
+                f"<div class='cell'><span>Controlados</span><strong>{e(reg_sidco.get('controlado'))}</strong></div>"
+                f"<div class='cell'><span>Extinguidos Hoy</span><strong>{e(reg_sidco.get('extinguido_hoy'))}</strong></div>"
+                f"<div class='cell'><span>Sup. Regional Hoy</span><strong>{e(reg_sidco.get('superficie_ha'))} ha</strong></div>"
+                "</div></div>"
+            )
+
+        html_doc = f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<style>
+  @page {{ size: A4; margin: 14mm; }}
+  body {{ font-family: 'Segoe UI', Arial, sans-serif; color: #0f172a; margin: 0; font-size: 12px; line-height: 1.45; }}
+  .header {{ background: #070b12; color: #f8fafc; padding: 18px 22px; border-radius: 10px; border-bottom: 4px solid #f97316; display: flex; justify-content: space-between; align-items: center; }}
+  .header h1 {{ margin: 0 0 4px 0; font-size: 20px; letter-spacing: -0.02em; }}
+  .header .sub {{ color: #94a3b8; font-size: 11px; }}
+  .badge {{ display: inline-block; background: {badge_bg}; color: #fff; padding: 5px 12px; border-radius: 99px; font-weight: 700; font-size: 12px; }}
+  .hero {{ margin-top: 14px; background: #f8fafc; border: 1px solid #cbd5e1; border-left: 5px solid {badge_bg}; border-radius: 8px; padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; }}
+  .hero h2 {{ margin: 0; font-size: 19px; color: #0f172a; }}
+  .hero .loc {{ color: #475569; font-size: 12px; margin-top: 2px; }}
+  .hero .sup {{ text-align: right; }}
+  .hero .sup .num {{ font-size: 24px; font-weight: 800; color: #ea580c; }}
+  .hero .sup .rad {{ font-size: 11px; color: #64748b; }}
+  .section {{ margin-top: 14px; }}
+  .section h3 {{ font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; color: #0f172a; border-bottom: 1.5px solid #cbd5e1; padding-bottom: 4px; margin: 0 0 8px 0; }}
+  .subnote {{ font-size: 10.5px; color: #64748b; margin: 0 0 8px 0; }}
+  .grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }}
+  .grid-5 {{ grid-template-columns: repeat(5, 1fr); }}
+  .cell {{ background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 7px 10px; }}
+  .cell span {{ display: block; font-size: 10px; color: #64748b; text-transform: uppercase; }}
+  .cell strong {{ display: block; font-size: 12px; color: #0f172a; margin-top: 2px; }}
+  .footer {{ margin-top: 20px; padding-top: 10px; border-top: 1px solid #cbd5e1; font-size: 10px; color: #475569; display: flex; justify-content: space-between; }}
+  .warn {{ margin-top: 10px; padding: 8px 12px; background: #fffbeb; border: 1px solid #fcd34d; border-radius: 6px; font-size: 10.5px; color: #92400e; }}
+</style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <h1>FICHA OFICIAL DE SINIESTRO — SIDCO / CONAF</h1>
+      <div class="sub">Sistema de Monitoreo de Incendios Forestales en Tiempo Real · ID Siniestro #{e(fire.get('id'))}</div>
+    </div>
+    <span class="badge">{e(estado)}</span>
+  </div>
+
+  <div class="hero">
+    <div>
+      <h2>{e(fire.get('nombre'))}</h2>
+      <div class="loc">{e(fire.get('comuna'))}, Provincia de {e(fire.get('provincia'))} · Región de {e(fire.get('region'))}</div>
+    </div>
+    <div class="sup">
+      <div class="num">{sup:.2f} ha</div>
+      <div class="rad">Radio estimado equivalente: ~{radius_m} m</div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h3>Identificación y Cronología Operativa</h3>
+    <div class="grid">
+      <div class='cell'><span>ID CONAF / ObjectID</span><strong>{e(fire.get('id'))} / {e(fire.get('object_id'))}</strong></div>
+      <div class='cell'><span>Número Regional / Ámbito</span><strong>#{e(fire.get('num_reg'))} · {e(fire.get('ambito'))}</strong></div>
+      <div class='cell'><span>Fecha y Hora de Inicio (Chile)</span><strong>{e(fire.get('f_inicio_cl'))} ({e(fire.get('dia_nom'))})</strong></div>
+      <div class='cell'><span>Fecha y Hora de Control (Chile)</span><strong>{e(fire.get('f_control_cl'))}</strong></div>
+      <div class='cell'><span>Fecha y Hora de Extinción (Chile)</span><strong>{e(fire.get('f_extincion_cl'))}</strong></div>
+      <div class='cell'><span>Combustible Inicial / SNASPE</span><strong>{e(fire.get('comb_inicial') or 'No informado')} · {e(fire.get('snaspe') or 'No')}</strong></div>
+      <div class='cell'><span>Coordenadas Geográficas</span><strong>{e(coords_str)}</strong></div>
+      <div class='cell'><span>Enlace Satelital</span><strong>{e(gmaps_url or 'No disponible')}</strong></div>
+    </div>
+  </div>
+
+  {perim_html}
+  {inicio_html}
+  {sidco_html}
+
+  <div class="warn">
+    <strong>Aviso:</strong> Documento generado a partir de los servicios públicos oficiales de CONAF / SIDCO / GEPRIF. No reemplaza los comunicados ni alertas oficiales de SENAPRED.
+  </div>
+  <div class="footer">
+    <span>Fuente: {e(fire.get('fuente') or 'CONAF / GEPRIF / SIDCO')}</span>
+    <span>Generado: {e(gen_time)} (America/Santiago)</span>
+  </div>
+</body>
+</html>"""
+
+        fd_html, html_path = tempfile.mkstemp(prefix="ficha_", suffix=".html", dir=DATA_DIR)
+        fd_pdf, pdf_path = tempfile.mkstemp(prefix="ficha_", suffix=".pdf", dir=DATA_DIR)
+        os.close(fd_pdf)
+        try:
+            with os.fdopen(fd_html, "w", encoding="utf-8") as f:
+                f.write(html_doc)
+            file_uri = "file:///" + html_path.replace("\\", "/")
+            subprocess.run(
+                [
+                    browser,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-sandbox",
+                    "--no-pdf-header-footer",
+                    f"--print-to-pdf={pdf_path}",
+                    file_uri,
+                ],
+                check=True,
+                timeout=25,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            with open(pdf_path, "rb") as pf:
+                return pf.read()
+        finally:
+            for p in (html_path, pdf_path):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+
+    def export_alerts_history_xlsx(
+        self,
+        periodo: str = "30d",
+        nivel: str | None = None,
+        dia: str | None = None,
+        mes: str | None = None,
+        anio: str | None = None,
+        region: str | None = None,
+        comuna: str | None = None,
+    ) -> bytes:
+        items = self.get_alerts_history(
+            periodo=periodo, nivel=nivel, dia=dia, mes=mes, anio=anio, region=region, comuna=comuna
+        )
         headers = ["Fecha Registro (CL)", "Nivel", "Incendio / Evento", "Estado", "Fecha Control (CL)", "Región", "Comuna", "Superficie (ha)", "Detalle"]
         rows = [
             [

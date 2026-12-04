@@ -840,7 +840,14 @@
     ]);
     const tbody = el("tbody");
     rows.forEach((r, idx) => {
-      const tr = el("tr", { className: idx === totalRowIndex ? "total-row" : "" }, r.map((c) => el("td", { text: c ?? "--" })));
+      const tr = el(
+        "tr",
+        { className: idx === totalRowIndex ? "total-row" : "" },
+        r.map((c) => {
+          if (c instanceof Node) return el("td", {}, [c]);
+          return el("td", { text: c ?? "--" });
+        })
+      );
       tbody.appendChild(tr);
     });
     tableEl.appendChild(thead);
@@ -916,16 +923,52 @@
   }
 
   // --------------------------------------------------------------------------- Modal Historial Alertas
+  function getHistoryFilterParams() {
+    const qs = new URLSearchParams({
+      periodo: $("history-period").value,
+      nivel: $("history-level").value,
+    });
+    const dia = $("history-day")?.value?.trim();
+    const mes = $("history-month")?.value?.trim();
+    const anio = $("history-year")?.value?.trim();
+    const region = $("history-region")?.value?.trim();
+    const comuna = $("history-comuna")?.value?.trim();
+    if (dia) qs.set("dia", dia);
+    if (mes) qs.set("mes", mes);
+    if (anio) qs.set("anio", anio);
+    if (region && region !== "all") qs.set("region", region);
+    if (comuna) qs.set("comuna", comuna);
+    return qs;
+  }
+
   async function loadHistoryTable() {
-    const periodo = $("history-period").value;
-    const nivel = $("history-level").value;
     try {
-      const resp = await fetch(`/api/alertas/historial?periodo=${encodeURIComponent(periodo)}&nivel=${encodeURIComponent(nivel)}`);
+      const qs = getHistoryFilterParams();
+      const resp = await fetch(`/api/alertas/historial?${qs.toString()}`);
       const items = await resp.json();
+      const estadoLabel = (a) => {
+        if (a.estado) return a.estado;
+        if (a.nivel === "CRITICO") return "En combate";
+        if (a.nivel === "ADVERTENCIA") return "En trayecto";
+        if (a.nivel === "PREVENTIVA") return "Bajo observación";
+        return a.nivel || "--";
+      };
+      const makePdfBtn = (a) => {
+        if (!a.fire_id) return "--";
+        return el("a", {
+          className: "btn-mini",
+          href: `/api/incendios/${encodeURIComponent(a.fire_id)}/ficha-pdf`,
+          title: `Descargar ficha PDF SIDCO de ${a.titulo}`,
+          style: "text-decoration:none;display:inline-flex;align-items:center;gap:4px;background:rgba(239,68,68,0.16);color:#fca5a5;border-color:rgba(239,68,68,0.45);",
+        }, [
+          el("i", { className: "fa-solid fa-file-pdf" }),
+          "PDF",
+        ]);
+      };
       const rows = items.length
-        ? items.map((a) => [a.fecha_cl, a.nivel, a.titulo, a.estado, a.f_control_cl || "--", a.region, a.comuna, a.superficie_ha ?? "--", a.detalle])
-        : [["Sin registros en el periodo seleccionado.", "", "", "", "", "", "", "", ""]];
-      buildTable($("tbl-history"), ["Fecha (CL)", "Nivel", "Incendio", "Estado", "Fecha Control (CL)", "Región", "Comuna", "Ha", "Detalle"], rows);
+        ? items.map((a) => [a.fecha_cl, estadoLabel(a), a.titulo, a.estado, a.f_control_cl || "--", a.region, a.comuna, a.superficie_ha ?? "--", a.detalle, makePdfBtn(a)])
+        : [["Sin registros con los filtros seleccionados.", "", "", "", "", "", "", "", "", ""]];
+      buildTable($("tbl-history"), ["Fecha (CL)", "Estado", "Incendio", "Estado CONAF", "Fecha Control (CL)", "Región", "Comuna", "Ha", "Detalle", "Ficha"], rows);
     } catch (err) {
       showToast(`Error cargando historial: ${err.message}`);
     }
@@ -1242,6 +1285,11 @@
     });
     $("history-period").addEventListener("change", loadHistoryTable);
     $("history-level").addEventListener("change", loadHistoryTable);
+    $("history-day")?.addEventListener("change", loadHistoryTable);
+    $("history-month")?.addEventListener("change", loadHistoryTable);
+    $("history-year")?.addEventListener("change", loadHistoryTable);
+    $("history-region")?.addEventListener("change", loadHistoryTable);
+    $("history-comuna")?.addEventListener("input", loadHistoryTable);
 
     $("modal-close").addEventListener("click", () => $("modal-inspector").classList.add("hidden"));
     $("modal-btn-fly").addEventListener("click", () => {
@@ -1307,10 +1355,7 @@
       });
     });
     $("btn-export-history").addEventListener("click", () => {
-      const qs = new URLSearchParams({
-        periodo: $("history-period").value,
-        nivel: $("history-level").value,
-      });
+      const qs = getHistoryFilterParams();
       window.location.href = `/api/alertas/historial/export?${qs.toString()}`;
     });
 
@@ -1418,9 +1463,29 @@
     }
   }
 
+  function initHistoryDateDefaults() {
+    const daySel = $("history-day");
+    if (daySel && daySel.options.length <= 1) {
+      for (let d = 1; d <= 31; d++) {
+        daySel.appendChild(el("option", { value: String(d), text: String(d).padStart(2, "0") }));
+      }
+    }
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Santiago",
+      year: "numeric",
+      month: "numeric",
+      day: "numeric",
+    }).formatToParts(new Date());
+    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+    if ($("history-day")) $("history-day").value = String(Number(map.day));
+    if ($("history-month")) $("history-month").value = String(Number(map.month));
+    if ($("history-year")) $("history-year").value = map.year;
+  }
+
   // --------------------------------------------------------------------------- Arranque
   startChileClock();
   bindEvents();
+  initHistoryDateDefaults();
   initDesktopNotifications();
   loadOverlayLayer("igm");
   $("btn-notify-allow")?.addEventListener("click", async () => {

@@ -64,7 +64,10 @@ SYNC_INTERVAL = max(60, int(os.environ.get("INCENDIOS_SYNC_INTERVAL", "300")))
 REGION_PARAM = set(REGIONES) | {"all"}
 ESTADO_PARAM = {"all", "activos", "combate", "trayecto", "controlados", "extinguidos"}
 VALID_PERIODS = {"24h", "7d", "30d", "90d", "365d"}
-VALID_LEVELS = {"ALL", "CRITICO", "ADVERTENCIA", "PREVENTIVA"}
+VALID_LEVELS = {
+    "ALL", "CRITICO", "ADVERTENCIA", "PREVENTIVA",
+    "EN COMBATE", "EN TRAYECTO", "BAJO OBSERVACION", "CONTROLADO", "EXTINGUIDO",
+}
 FIRE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 
 CSP = "; ".join([
@@ -172,6 +175,21 @@ def api_incendio_detalle(fire_id: str):
     return jsonify(item)
 
 
+@app.route("/api/incendios/<fire_id>/ficha-pdf")
+def api_incendio_ficha_pdf(fire_id: str):
+    if not FIRE_ID_RE.match(fire_id):
+        abort(400, description="ID de incendio inválido.")
+    pdf_bytes = service.build_fire_ficha_pdf(fire_id)
+    if not pdf_bytes:
+        abort(404, description="No se encontró información del siniestro.")
+    filename = f"ficha_siniestro_sidco_{fire_id}.pdf"
+    return Response(
+        pdf_bytes,
+        mimetype="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @app.route("/api/capas/<capa>")
 def api_capa(capa: str):
     layer_map = {
@@ -197,20 +215,48 @@ def api_alertas():
 def api_alertas_historial():
     periodo = request.args.get("periodo", "30d").strip()
     nivel = request.args.get("nivel", "ALL").strip().upper()
+    dia = request.args.get("dia", "").strip() or None
+    mes = request.args.get("mes", "").strip() or None
+    anio = request.args.get("anio", "").strip() or None
+    region = request.args.get("region", "all").strip()
+    comuna = request.args.get("comuna", "").strip()[:60] or None
     if periodo not in VALID_PERIODS:
         abort(400, description="Periodo inválido.")
     if nivel not in VALID_LEVELS:
-        abort(400, description="Nivel inválido.")
-    return jsonify(service.get_alerts_history(periodo=periodo, nivel=None if nivel == "ALL" else nivel))
+        abort(400, description="Estado/Nivel inválido.")
+    if region not in REGION_PARAM:
+        abort(400, description="Región inválida.")
+    return jsonify(service.get_alerts_history(
+        periodo=periodo,
+        nivel=None if nivel == "ALL" else nivel,
+        dia=dia,
+        mes=mes,
+        anio=anio,
+        region=region,
+        comuna=comuna,
+    ))
 
 
 @app.route("/api/alertas/historial/export")
 def api_alertas_historial_export():
     periodo = request.args.get("periodo", "30d").strip()
     nivel = request.args.get("nivel", "ALL").strip().upper()
-    if periodo not in VALID_PERIODS or nivel not in VALID_LEVELS:
+    dia = request.args.get("dia", "").strip() or None
+    mes = request.args.get("mes", "").strip() or None
+    anio = request.args.get("anio", "").strip() or None
+    region = request.args.get("region", "all").strip()
+    comuna = request.args.get("comuna", "").strip()[:60] or None
+    if periodo not in VALID_PERIODS or nivel not in VALID_LEVELS or region not in REGION_PARAM:
         abort(400, description="Parámetros de exportación inválidos.")
-    xlsx_bytes = service.export_alerts_history_xlsx(periodo=periodo, nivel=None if nivel == "ALL" else nivel)
+    xlsx_bytes = service.export_alerts_history_xlsx(
+        periodo=periodo,
+        nivel=None if nivel == "ALL" else nivel,
+        dia=dia,
+        mes=mes,
+        anio=anio,
+        region=region,
+        comuna=comuna,
+    )
     stamp = datetime.now().strftime("%Y%m%d_%H%M")
     filename = f"conaf_historial_alertas_{periodo}_{stamp}.xlsx"
     return Response(
