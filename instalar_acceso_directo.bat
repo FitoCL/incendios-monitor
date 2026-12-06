@@ -40,6 +40,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
+ie4uinit.exe -show >nul 2>&1
 echo.
 echo [LISTO] Se crearon los accesos directos con el logo en el Escritorio y Menu Inicio.
 echo         Puedes iniciar la aplicacion desde cualquiera de ellos.

@@ -8,42 +8,37 @@ echo   CONAF Fire Monitor (FastAPI + Uvicorn ASGI) - v1.1.0
 echo ============================================================
 echo.
 
-REM 1. Detectar Python real (evitar alias vacio de Microsoft Store)
+REM 1. Buscar Python en PATH o rutas estandar de Windows
 set "PY_CMD="
-python -c "import sys; assert sys.version_info >= (3, 10)" >nul 2>&1
-if %errorlevel%==0 set "PY_CMD=python"
+call :FIND_PYTHON
 
 if not defined PY_CMD (
-    py -3 -c "import sys; assert sys.version_info >= (3, 10)" >nul 2>&1
-    if %errorlevel%==0 set "PY_CMD=py -3"
+    echo [AVISO] Python 3.10+ no encontrado. Descargando e instalando Python 3.12...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+      "$url = 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe'; " ^
+      "$out = Join-Path $env:TEMP 'python-3.12.8-amd64.exe'; " ^
+      "Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing; " ^
+      "Start-Process -FilePath $out -ArgumentList '/quiet InstallAllUsers=0 PrependPath=1 Include_test=0' -Wait; " ^
+      "Remove-Item $out -Force -ErrorAction SilentlyContinue"
+    call :FIND_PYTHON
 )
 
 if not defined PY_CMD (
-    echo [AVISO] Python 3.10+ no se encuentra instalado en este equipo.
-    where winget >nul 2>&1
-    if %errorlevel%==0 (
-        echo [INFO] Intentando instalar Python 3.12 automaticamente via winget...
-        winget install -e --id Python.Python.3.12 --accept-package-agreements --accept-source-agreements
-        echo.
-        echo [INFO] Cierra esta ventana y vuelve a ejecutar iniciar_monitor.bat.
-        pause
-        exit /b 0
-    ) else (
-        echo [ERROR] Instala Python 3.11+ desde https://www.python.org/downloads/
-        start "" "https://www.python.org/downloads/"
-        pause
-        exit /b 1
-    )
+    echo [ERROR] No se pudo detectar Python automaticamente.
+    echo         Instalalo desde https://www.python.org/downloads/ marcando "Add Python to PATH".
+    start "" "https://www.python.org/downloads/"
+    pause
+    exit /b 1
 )
 
 echo [OK] Python detectado:
-%PY_CMD% --version
+"%PY_CMD%" --version
 echo.
 
 REM 2. Crear entorno virtual (.venv) si no existe
 if not exist ".venv\Scripts\python.exe" (
     echo [INFO] Creando entorno virtual local (.venv)...
-    %PY_CMD% -m venv .venv
+    "%PY_CMD%" -m venv .venv
     if errorlevel 1 (
         echo [ERROR] No se pudo crear el entorno virtual .venv.
         pause
@@ -83,4 +78,26 @@ if errorlevel 1 (
     echo [ERROR] El servidor se detuvo con errores.
     pause
 )
-endlocal
+exit /b 0
+
+:FIND_PYTHON
+python -c "import sys; assert sys.version_info >= (3, 10)" >nul 2>&1
+if %errorlevel%==0 (
+    for /f "delims=" %%I in ('python -c "import sys; print(sys.executable)"') do set "PY_CMD=%%I"
+    exit /b 0
+)
+py -3 -c "import sys; assert sys.version_info >= (3, 10)" >nul 2>&1
+if %errorlevel%==0 (
+    for /f "delims=" %%I in ('py -3 -c "import sys; print(sys.executable)"') do set "PY_CMD=%%I"
+    exit /b 0
+)
+for /d %%D in ("%LocalAppData%\Programs\Python\Python31*" "C:\Program Files\Python31*") do (
+    if exist "%%~D\python.exe" (
+        "%%~D\python.exe" -c "import sys; assert sys.version_info >= (3, 10)" >nul 2>&1
+        if %errorlevel%==0 (
+            set "PY_CMD=%%~D\python.exe"
+            exit /b 0
+        )
+    )
+)
+exit /b 1
