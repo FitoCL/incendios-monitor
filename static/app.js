@@ -700,7 +700,9 @@
           el("span", { className: "card-title", text: a.titulo }),
           el("span", {
             className: `status-pill sp-${a.nivel}`,
-            text: a.nivel === "CRITICO" ? "En combate" : (a.nivel === "ADVERTENCIA" ? "En trayecto" : (a.estado || a.nivel)),
+            text: a.tipo === "firms"
+              ? "Foco FIRMS"
+              : (a.nivel === "CRITICO" ? "En combate" : (a.nivel === "ADVERTENCIA" ? "En trayecto" : (a.estado || a.nivel))),
           }),
         ]),
         el("div", { className: "card-tags" }, [

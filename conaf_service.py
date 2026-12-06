@@ -278,12 +278,14 @@ class ConafMonitorService:
 
         # 1) Incendios de magnitud vigente (SIDCO)
         for m in self.ocurrencia.get("incendios_magnitud") or []:
+            m_estado = m.get("estado", "En combate")
+            m_nivel = "ADVERTENCIA" if m_estado == "En trayecto" else ("PREVENTIVA" if m_estado == "Bajo observación" else "CRITICO")
             alerts.append({
                 "id": f"mag-{m.get('nombre', '')}-{m.get('comuna', '')}",
-                "nivel": "CRITICO",
+                "nivel": m_nivel,
                 "tipo": "magnitud",
                 "titulo": f"Incendio de Magnitud: {m.get('nombre', 'Sin nombre')}",
-                "estado": m.get("estado", "En combate"),
+                "estado": m_estado,
                 "region": m.get("region", ""),
                 "region_codigo": m.get("region_codigo", ""),
                 "comuna": m.get("comuna", ""),
@@ -364,40 +366,6 @@ class ConafMonitorService:
                 "fire_id": f["id"],
                 "lat": f.get("lat"),
                 "lon": f.get("lon"),
-            })
-
-        # 3) Focos satelitales FIRMS solo si son del año en curso y últimos 30 días
-        cutoff_str = (now - timedelta(days=30)).strftime("%Y-%m-%d")
-        high_frp = []
-        for feat in (self.firms_fc.get("features") or []):
-            p = feat.get("properties") or {}
-            acq = str(p.get("acq_date") or "")
-            if not acq.startswith(str(current_year)) or acq < cutoff_str:
-                continue
-            frp = p.get("frp")
-            if isinstance(frp, (int, float)) and frp >= 80.0:
-                high_frp.append(p)
-        high_frp.sort(key=lambda x: x.get("frp") or 0, reverse=True)
-        for p in high_frp[:5]:
-            alerts.append({
-                "id": f"firms-{p.get('fid')}",
-                "nivel": "ADVERTENCIA",
-                "tipo": "firms",
-                "titulo": f"Foco térmico satelital ({p.get('satellite', 'FIRMS')})",
-                "estado": f"FRP {p.get('frp')} MW",
-                "region": p.get("region", ""),
-                "region_codigo": p.get("region_codigo", ""),
-                "comuna": p.get("comuna", ""),
-                "provincia": p.get("provincia", ""),
-                "ambito": p.get("satellite", "FIRMS"),
-                "superficie_ha": None,
-                "detalle": f"Detección térmica alta intensidad (FRP {p.get('frp')} MW · Confianza {p.get('confidence') or 'N/D'})",
-                "fecha": p.get("localtime") or p.get("acq_date") or "--",
-                "f_inicio_ms": int(now.timestamp() * 1000),
-                "elapsed": "Satelital",
-                "fire_id": None,
-                "lat": p.get("lat"),
-                "lon": p.get("lon"),
             })
 
         order = {"CRITICO": 0, "ADVERTENCIA": 1, "PREVENTIVA": 2}
