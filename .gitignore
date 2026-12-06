@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .venv/
+.python/
 venv/
 data/.csrf_token
 data/.email_key
