@@ -8,6 +8,19 @@ Aplicación web de monitoreo de incendios forestales y alertas en tiempo real pa
 
 ---
 
+## Novedades `v1.1.0`
+
+- **Backend ASGI Asíncrono (`FastAPI + Uvicorn + Pydantic`):**
+  - Migración completa desde Flask + Waitress a **FastAPI + Uvicorn**, con validación estricta de payloads mediante **Pydantic**, middleware de cabeceras de seguridad (`CSP`, `X-Frame-Options: DENY`, `nosniff`), protección CSRF y límite de tamaño de peticiones (`8 KB`).
+- **Instalador y Lanzador Automático (`iniciar_monitor.bat`):**
+  - Verifica si Python está instalado (con instalación asistida vía `winget` si falta), crea el entorno virtual `.venv`, instala `requirements.txt` y abre automáticamente `http://127.0.0.1:5050` en el navegador.
+- **Historial Completo + Filtros Avanzados + Ficha PDF SIDCO:**
+  - Combina alertas históricas con todos los incendios registrados de la temporada (`data/incendios.db`).
+  - Filtros por estado real (`En combate`, `En trayecto`, `Bajo observación`, `Controlado`, `Extinguido`), **Día (`01`–`31`)**, **Mes**, **Año**, **Región** y **Comuna**.
+  - Botón **`PDF`** por cada fila para descargar la **Ficha Oficial de Siniestro SIDCO / CONAF** generada en A4 vía Edge/Chrome headless.
+
+---
+
 ## Características principales (`v1.0.0`)
 
 1. **Mapa Satelital + Capas Oficiales (`Satelital + Calles (Google)`, `Esri`, `Oscuro Detallado (OSM)`):**
@@ -32,6 +45,10 @@ Aplicación web de monitoreo de incendios forestales y alertas en tiempo real pa
 
 ## Instalación y ejecución local
 
+### Opción 1: Automática en Windows (1 clic)
+Haz doble clic en **`iniciar_monitor.bat`**. El script verifica Python, crea `.venv`, instala todas las dependencias de `requirements.txt`, inicia Uvicorn y abre el navegador en `http://127.0.0.1:5050`.
+
+### Opción 2: Manual
 ```bash
 pip install -r requirements.txt
 python app.py

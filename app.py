@@ -1,11 +1,12 @@
 """
-CONAF Fire Monitor - Servidor web Flask + Waitress.
+CONAF Fire Monitor - Servidor web ASGI asíncrono (FastAPI + Uvicorn).
 
 Seguridad:
   * Escucha por defecto en 127.0.0.1:5050 (configurable vía APP_HOST / APP_PORT).
   * Endpoints POST protegidos con token CSRF persistente + verificación de Origin/Referer.
   * Token de administrador opcional (INCENDIOS_ADMIN_TOKEN) si se expone fuera de localhost.
   * CSP estricta (sin scripts inline), X-Frame-Options: DENY, X-Content-Type-Options: nosniff.
+  * Validación tipada con Pydantic y límite de tamaño de petición (8 KB).
   * Caché intermedio en backend cada 5 minutos (300 s) por buenas prácticas y términos de uso CONAF.
 """
 
@@ -16,28 +17,28 @@ import logging
 import os
 import re
 import secrets
+from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import Any
 from urllib.parse import urlparse
 
-from flask import Flask, Response, abort, jsonify, render_template, request
-from werkzeug.exceptions import HTTPException
+import uvicorn
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field
 
 from conaf_client import IGM_SIDCO_MAPSERVER, REGIONES, REGION_ORDER, finite_float
 from conaf_service import DATA_DIR, service
 from email_alerts import EmailAlertManager
 
-email_manager = EmailAlertManager(os.path.join(DATA_DIR, "email_subscriptions.db"))
-service.on_alerts_callback = email_manager.process_alerts
-
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("app")
 
-app = Flask(__name__)
-app.config.update(
-    MAX_CONTENT_LENGTH=8 * 1024,
-    JSON_SORT_KEYS=False,
-    TEMPLATES_AUTO_RELOAD=True,
-)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+email_manager = EmailAlertManager(os.path.join(DATA_DIR, "email_subscriptions.db"))
+service.on_alerts_callback = email_manager.process_alerts
 
 
 def _load_or_create_csrf() -> str:
@@ -60,6 +61,7 @@ def _load_or_create_csrf() -> str:
 CSRF_TOKEN = _load_or_create_csrf()
 ADMIN_TOKEN = os.environ.get("INCENDIOS_ADMIN_TOKEN", "").strip() or None
 SYNC_INTERVAL = max(60, int(os.environ.get("INCENDIOS_SYNC_INTERVAL", "300")))
+MAX_BODY_BYTES = 8 * 1024
 
 REGION_PARAM = set(REGIONES) | {"all"}
 ESTADO_PARAM = {"all", "activos", "combate", "trayecto", "controlados", "extinguidos"}
@@ -84,114 +86,172 @@ CSP = "; ".join([
 ])
 
 
-# ----------------------------------------------------------------------------- Seguridad
-@app.after_request
-def security_headers(resp: Response) -> Response:
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    service.start_scheduler(SYNC_INTERVAL)
+    yield
+
+
+app = FastAPI(title="CONAF Fire Monitor", docs_url=None, redoc_url=None, lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
+
+templates = Jinja2Templates(directory=os.path.join(BASE_DIR, "templates"))
+
+
+def _flask_compat_url_for(endpoint: str, **values: Any) -> str:
+    if endpoint == "static":
+        filename = str(values.pop("filename", "")).lstrip("/")
+        v = values.pop("v", None)
+        return f"/static/{filename}?v={v}" if v is not None else f"/static/{filename}"
+    return "/"
+
+
+templates.env.globals["url_for"] = _flask_compat_url_for
+
+
+# ----------------------------------------------------------------------------- Seguridad y Middlewares
+@app.middleware("http")
+async def security_and_size_middleware(request: Request, call_next):
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        cl = request.headers.get("content-length")
+        if cl and cl.isdigit() and int(cl) > MAX_BODY_BYTES:
+            return JSONResponse({"error": "Payload Too Large", "mensaje": "Cuerpo excede 8 KB."}, status_code=413)
+    resp = await call_next(request)
     resp.headers["Content-Security-Policy"] = CSP
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     resp.headers["Permissions-Policy"] = "geolocation=(), camera=(), microphone=(), payment=()"
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-    resp.headers.pop("Server", None)
     return resp
 
 
-def _same_origin() -> bool:
-    origin = request.headers.get("Origin") or request.headers.get("Referer")
+@app.exception_handler(HTTPException)
+async def http_exception_handler(_request: Request, exc: HTTPException):
+    return JSONResponse({"error": "Error", "mensaje": exc.detail}, status_code=exc.status_code)
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(_request: Request, exc: Exception):
+    log.exception("Error no controlado: %s", exc)
+    return JSONResponse({"error": "Error interno", "mensaje": "Ocurrió un error inesperado."}, status_code=500)
+
+
+def _same_origin(request: Request) -> bool:
+    origin = request.headers.get("origin") or request.headers.get("referer")
     if not origin:
         return False
     o = urlparse(origin)
-    return o.scheme in ("http", "https") and o.netloc == request.host
+    host_hdr = request.headers.get("host", "")
+    return o.scheme in ("http", "https") and o.netloc == host_hdr
 
 
-def require_write_access() -> None:
-    if not _same_origin():
-        abort(403, description="Origen no permitido.")
-    sent = request.headers.get("X-CSRF-Token", "")
+def require_write_access(request: Request) -> None:
+    if not _same_origin(request):
+        raise HTTPException(status_code=403, detail="Origen no permitido.")
+    sent = request.headers.get("x-csrf-token", "")
     if not hmac.compare_digest(sent, CSRF_TOKEN):
-        abort(403, description="Token CSRF inválido. Recarga la página.")
+        raise HTTPException(status_code=403, detail="Token CSRF inválido. Recarga la página.")
     if ADMIN_TOKEN:
-        admin = request.headers.get("X-Admin-Token", "")
+        admin = request.headers.get("x-admin-token", "")
         if not hmac.compare_digest(admin, ADMIN_TOKEN):
-            abort(401, description="Se requiere token de administrador.")
+            raise HTTPException(status_code=401, detail="Se requiere token de administrador.")
 
 
-@app.errorhandler(HTTPException)
-def http_error(e: HTTPException):
-    return jsonify({"error": e.name, "mensaje": e.description}), e.code
+# ----------------------------------------------------------------------------- Modelos Pydantic
+class UmbralPayload(BaseModel):
+    region: str
+    ha_advertencia: float | None = None
+    ha_critico: float | None = None
 
 
-@app.errorhandler(Exception)
-def unhandled(e: Exception):
-    log.exception("Error no controlado")
-    return jsonify({"error": "Error interno", "mensaje": "Ocurrió un error inesperado."}), 500
+class SubscriptionPayload(BaseModel):
+    email: str = Field(..., min_length=3, max_length=120)
+    regions: list[str] = Field(default_factory=lambda: ["all"])
+    levels: list[str] = Field(default_factory=lambda: ["CRITICO", "ADVERTENCIA"])
+
+
+class PausePayload(BaseModel):
+    email: str = Field(..., min_length=3, max_length=120)
+    paused: bool = True
+
+
+class DeactivatePayload(BaseModel):
+    email: str = Field(..., min_length=3, max_length=120)
 
 
 # ----------------------------------------------------------------------------- Vistas y API
-@app.route("/")
-def index():
+@app.get("/", response_class=HTMLResponse)
+async def index(request: Request):
     regiones_ordenadas = [(code, REGIONES[code]) for code in REGION_ORDER]
-    return render_template(
-        "index.html",
-        csrf_token=CSRF_TOKEN,
-        admin_required=bool(ADMIN_TOKEN),
-        regiones=regiones_ordenadas,
-        igm_mapserver=IGM_SIDCO_MAPSERVER,
+    return templates.TemplateResponse(
+        request=request,
+        name="index.html",
+        context={
+            "csrf_token": CSRF_TOKEN,
+            "admin_required": bool(ADMIN_TOKEN),
+            "regiones": regiones_ordenadas,
+            "igm_mapserver": IGM_SIDCO_MAPSERVER,
+        },
     )
 
 
-@app.route("/api/health")
-def api_health():
-    return jsonify(service.health())
+@app.get("/api/health")
+async def api_health():
+    return service.health()
 
 
-@app.route("/api/summary")
-def api_summary():
-    return jsonify(service.summary())
+@app.get("/api/summary")
+async def api_summary():
+    return service.summary()
 
 
-@app.route("/api/incendios")
-def api_incendios():
-    region = request.args.get("region", "all").strip()
-    estado = request.args.get("estado", "all").strip().lower()
-    q = request.args.get("q", "").strip()[:80]
-    if region not in REGION_PARAM:
-        abort(400, description="Región inválida.")
-    if estado not in ESTADO_PARAM:
-        abort(400, description="Filtro de estado inválido.")
-    resp = jsonify(service.get_incendios(region=region, estado=estado, q=q))
-    resp.headers["X-CONAF-Syncing"] = "true" if service.is_syncing() else "false"
-    return resp
+@app.get("/api/incendios")
+async def api_incendios(
+    region: str = Query("all"),
+    estado: str = Query("all"),
+    q: str = Query("", max_length=80),
+):
+    reg = region.strip()
+    est = estado.strip().lower()
+    if reg not in REGION_PARAM:
+        raise HTTPException(status_code=400, detail="Región inválida.")
+    if est not in ESTADO_PARAM:
+        raise HTTPException(status_code=400, detail="Filtro de estado inválido.")
+    data = service.get_incendios(region=reg, estado=est, q=q.strip())
+    return JSONResponse(
+        content=data,
+        headers={"X-CONAF-Syncing": "true" if service.is_syncing() else "false"},
+    )
 
 
-@app.route("/api/incendios/<fire_id>")
-def api_incendio_detalle(fire_id: str):
+@app.get("/api/incendios/{fire_id}")
+async def api_incendio_detalle(fire_id: str):
     if not FIRE_ID_RE.match(fire_id):
-        abort(400, description="ID de incendio inválido.")
+        raise HTTPException(status_code=400, detail="ID de incendio inválido.")
     item = service.get_incendio_by_id(fire_id)
     if not item:
-        abort(404, description="Incendio no encontrado.")
-    return jsonify(item)
+        raise HTTPException(status_code=404, detail="Incendio no encontrado.")
+    return item
 
 
-@app.route("/api/incendios/<fire_id>/ficha-pdf")
-def api_incendio_ficha_pdf(fire_id: str):
+@app.get("/api/incendios/{fire_id}/ficha-pdf")
+async def api_incendio_ficha_pdf(fire_id: str):
     if not FIRE_ID_RE.match(fire_id):
-        abort(400, description="ID de incendio inválido.")
+        raise HTTPException(status_code=400, detail="ID de incendio inválido.")
     pdf_bytes = service.build_fire_ficha_pdf(fire_id)
     if not pdf_bytes:
-        abort(404, description="No se encontró información del siniestro.")
+        raise HTTPException(status_code=404, detail="No se encontró información del siniestro.")
     filename = f"ficha_siniestro_sidco_{fire_id}.pdf"
     return Response(
-        pdf_bytes,
-        mimetype="application/pdf",
+        content=pdf_bytes,
+        media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
-@app.route("/api/capas/<capa>")
-def api_capa(capa: str):
+@app.get("/api/capas/{capa}")
+async def api_capa(capa: str, region: str = Query("all")):
     layer_map = {
         "firms": "firms",
         "perimetros": "perimetros",
@@ -199,206 +259,193 @@ def api_capa(capa: str):
         "puntos-inicio": "puntos_inicio",
     }
     if capa not in layer_map:
-        abort(404, description="Capa geoespacial desconocida.")
-    region = request.args.get("region", "all").strip()
-    if region not in REGION_PARAM:
-        abort(400, description="Región inválida.")
-    return jsonify(service.get_layer(layer_map[capa], region=region))
+        raise HTTPException(status_code=404, detail="Capa geoespacial desconocida.")
+    reg = region.strip()
+    if reg not in REGION_PARAM:
+        raise HTTPException(status_code=400, detail="Región inválida.")
+    return service.get_layer(layer_map[capa], region=reg)
 
 
-@app.route("/api/alertas")
-def api_alertas():
-    return jsonify(service.get_alertas())
+@app.get("/api/alertas")
+async def api_alertas():
+    return service.get_alertas()
 
 
-@app.route("/api/alertas/historial")
-def api_alertas_historial():
-    periodo = request.args.get("periodo", "30d").strip()
-    nivel = request.args.get("nivel", "ALL").strip().upper()
-    dia = request.args.get("dia", "").strip() or None
-    mes = request.args.get("mes", "").strip() or None
-    anio = request.args.get("anio", "").strip() or None
-    region = request.args.get("region", "all").strip()
-    comuna = request.args.get("comuna", "").strip()[:60] or None
-    if periodo not in VALID_PERIODS:
-        abort(400, description="Periodo inválido.")
-    if nivel not in VALID_LEVELS:
-        abort(400, description="Estado/Nivel inválido.")
-    if region not in REGION_PARAM:
-        abort(400, description="Región inválida.")
-    return jsonify(service.get_alerts_history(
-        periodo=periodo,
-        nivel=None if nivel == "ALL" else nivel,
-        dia=dia,
-        mes=mes,
-        anio=anio,
-        region=region,
-        comuna=comuna,
-    ))
+@app.get("/api/alertas/historial")
+async def api_alertas_historial(
+    periodo: str = Query("30d"),
+    nivel: str = Query("ALL"),
+    dia: str = Query(""),
+    mes: str = Query(""),
+    anio: str = Query(""),
+    region: str = Query("all"),
+    comuna: str = Query("", max_length=60),
+):
+    per = periodo.strip()
+    niv = nivel.strip().upper()
+    reg = region.strip()
+    if per not in VALID_PERIODS:
+        raise HTTPException(status_code=400, detail="Periodo inválido.")
+    if niv not in VALID_LEVELS:
+        raise HTTPException(status_code=400, detail="Estado/Nivel inválido.")
+    if reg not in REGION_PARAM:
+        raise HTTPException(status_code=400, detail="Región inválida.")
+    return service.get_alerts_history(
+        periodo=per,
+        nivel=None if niv == "ALL" else niv,
+        dia=dia.strip() or None,
+        mes=mes.strip() or None,
+        anio=anio.strip() or None,
+        region=reg,
+        comuna=comuna.strip() or None,
+    )
 
 
-@app.route("/api/alertas/historial/export")
-def api_alertas_historial_export():
-    periodo = request.args.get("periodo", "30d").strip()
-    nivel = request.args.get("nivel", "ALL").strip().upper()
-    dia = request.args.get("dia", "").strip() or None
-    mes = request.args.get("mes", "").strip() or None
-    anio = request.args.get("anio", "").strip() or None
-    region = request.args.get("region", "all").strip()
-    comuna = request.args.get("comuna", "").strip()[:60] or None
-    if periodo not in VALID_PERIODS or nivel not in VALID_LEVELS or region not in REGION_PARAM:
-        abort(400, description="Parámetros de exportación inválidos.")
+@app.get("/api/alertas/historial/export")
+async def api_alertas_historial_export(
+    periodo: str = Query("30d"),
+    nivel: str = Query("ALL"),
+    dia: str = Query(""),
+    mes: str = Query(""),
+    anio: str = Query(""),
+    region: str = Query("all"),
+    comuna: str = Query("", max_length=60),
+):
+    per = periodo.strip()
+    niv = nivel.strip().upper()
+    reg = region.strip()
+    if per not in VALID_PERIODS or niv not in VALID_LEVELS or reg not in REGION_PARAM:
+        raise HTTPException(status_code=400, detail="Parámetros de exportación inválidos.")
     xlsx_bytes = service.export_alerts_history_xlsx(
-        periodo=periodo,
-        nivel=None if nivel == "ALL" else nivel,
-        dia=dia,
-        mes=mes,
-        anio=anio,
-        region=region,
-        comuna=comuna,
+        periodo=per,
+        nivel=None if niv == "ALL" else niv,
+        dia=dia.strip() or None,
+        mes=mes.strip() or None,
+        anio=anio.strip() or None,
+        region=reg,
+        comuna=comuna.strip() or None,
     )
     stamp = datetime.now().strftime("%Y%m%d_%H%M")
-    filename = f"conaf_historial_alertas_{periodo}_{stamp}.xlsx"
+    filename = f"conaf_historial_alertas_{per}_{stamp}.xlsx"
     return Response(
-        xlsx_bytes,
-        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
-@app.route("/api/export/incendios")
-def api_export_incendios():
-    region = request.args.get("region", "all").strip()
-    estado = request.args.get("estado", "all").strip().lower()
-    if region not in REGION_PARAM or estado not in ESTADO_PARAM:
-        abort(400, description="Parámetros de exportación inválidos.")
-    xlsx_bytes = service.export_incendios_xlsx(region=region, estado=estado)
+@app.get("/api/export/incendios")
+async def api_export_incendios(region: str = Query("all"), estado: str = Query("all")):
+    reg = region.strip()
+    est = estado.strip().lower()
+    if reg not in REGION_PARAM or est not in ESTADO_PARAM:
+        raise HTTPException(status_code=400, detail="Parámetros de exportación inválidos.")
+    xlsx_bytes = service.export_incendios_xlsx(region=reg, estado=est)
     stamp = datetime.now().strftime("%Y%m%d_%H%M")
-    filename = f"conaf_incendios_{region}_{estado}_{stamp}.xlsx"
+    filename = f"conaf_incendios_{reg}_{est}_{stamp}.xlsx"
     return Response(
-        xlsx_bytes,
-        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
-@app.route("/api/export/sidco")
-def api_export_sidco():
-    tab = request.args.get("tab", "dia").strip().lower()
-    if tab not in ("dia", "acum", "mag"):
-        abort(400, description="Segmentador SIDCO inválido.")
-    xlsx_bytes = service.export_sidco_xlsx(tab=tab)
+@app.get("/api/export/sidco")
+async def api_export_sidco(tab: str = Query("dia")):
+    t = tab.strip().lower()
+    if t not in ("dia", "acum", "mag"):
+        raise HTTPException(status_code=400, detail="Segmentador SIDCO inválido.")
+    xlsx_bytes = service.export_sidco_xlsx(tab=t)
     stamp = datetime.now().strftime("%Y%m%d_%H%M")
-    filename = f"conaf_sidco_{tab}_{stamp}.xlsx"
+    filename = f"conaf_sidco_{t}_{stamp}.xlsx"
     return Response(
-        xlsx_bytes,
-        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
-@app.route("/api/sync", methods=["POST"])
-def api_sync():
-    require_write_access()
+@app.post("/api/sync", dependencies=[Depends(require_write_access)])
+async def api_sync():
     ok, msg = service.request_manual_sync()
-    return jsonify({"status": "ok" if ok else "rechazado", "mensaje": msg}), (202 if ok else 429)
+    return JSONResponse(
+        content={"status": "ok" if ok else "rechazado", "mensaje": msg},
+        status_code=202 if ok else 429,
+    )
 
 
-@app.route("/api/umbrales", methods=["GET"])
-def api_get_umbrales():
-    return jsonify(service.get_umbrales())
+@app.get("/api/umbrales")
+async def api_get_umbrales():
+    return service.get_umbrales()
 
 
-@app.route("/api/umbrales", methods=["POST"])
-def api_post_umbrales():
-    require_write_access()
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        abort(400, description="Se esperaba un cuerpo JSON.")
-    region = str(data.get("region", "")).strip()
+@app.post("/api/umbrales", dependencies=[Depends(require_write_access)])
+async def api_post_umbrales(payload: UmbralPayload):
+    region = payload.region.strip()
     if region not in REGIONES:
-        abort(400, description="Región inválida.")
-    ha_adv = finite_float(data.get("ha_advertencia"))
-    ha_crit = finite_float(data.get("ha_critico"))
+        raise HTTPException(status_code=400, detail="Región inválida.")
+    ha_adv = finite_float(payload.ha_advertencia)
+    ha_crit = finite_float(payload.ha_critico)
     if (ha_adv is not None and ha_adv < 0) or (ha_crit is not None and ha_crit < 0):
-        abort(400, description="Los umbrales en hectáreas deben ser >= 0.")
+        raise HTTPException(status_code=400, detail="Los umbrales en hectáreas deben ser >= 0.")
     if ha_adv is not None and ha_crit is not None and ha_adv >= ha_crit:
-        abort(400, description="El umbral de advertencia debe ser menor que el crítico.")
+        raise HTTPException(status_code=400, detail="El umbral de advertencia debe ser menor que el crítico.")
     regla = service.update_umbral(region, ha_adv, ha_crit)
-    return jsonify({"status": "ok", "regla": regla})
+    return {"status": "ok", "regla": regla}
 
 
-@app.route("/api/suscripciones", methods=["POST"])
-def api_create_subscription():
-    require_write_access()
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        abort(400, description="Cuerpo JSON inválido.")
-    email = str(data.get("email", "")).strip()
-    raw_regions = data.get("regions") or ["all"]
-    raw_levels = data.get("levels") or ["CRITICO", "ADVERTENCIA"]
-    if not isinstance(raw_regions, list) or not isinstance(raw_levels, list):
-        abort(400, description="Formato de regiones o niveles inválido.")
-    regions = [str(r).strip() for r in raw_regions if str(r).strip() in REGION_PARAM]
-    ok, msg, pending = email_manager.subscribe(email, regions or ["all"], raw_levels, base_url=request.host_url)
+@app.post("/api/suscripciones", dependencies=[Depends(require_write_access)])
+async def api_create_subscription(payload: SubscriptionPayload, request: Request):
+    regions = [str(r).strip() for r in payload.regions if str(r).strip() in REGION_PARAM]
+    ok, msg, pending = email_manager.subscribe(
+        payload.email, regions or ["all"], payload.levels, base_url=str(request.base_url)
+    )
     if not ok:
-        abort(400, description=msg)
-    return jsonify({"status": "ok", "mensaje": msg, "pendiente_confirmacion": pending})
+        raise HTTPException(status_code=400, detail=msg)
+    return {"status": "ok", "mensaje": msg, "pendiente_confirmacion": pending}
 
 
-@app.route("/api/suscripciones/estado")
-def api_subscription_status():
-    email = request.args.get("email", "").strip()
-    return jsonify(email_manager.get_subscription(email))
+@app.get("/api/suscripciones/estado")
+async def api_subscription_status(email: str = Query("")):
+    return email_manager.get_subscription(email.strip())
 
 
-@app.route("/api/suscripciones/pausar", methods=["POST"])
-def api_pause_subscription():
-    require_write_access()
-    data = request.get_json(silent=True) or {}
-    email = str(data.get("email", "")).strip()
-    paused = bool(data.get("paused", True))
-    ok, msg = email_manager.set_paused(email, paused)
+@app.post("/api/suscripciones/pausar", dependencies=[Depends(require_write_access)])
+async def api_pause_subscription(payload: PausePayload):
+    ok, msg = email_manager.set_paused(payload.email, payload.paused)
     if not ok:
-        abort(400, description=msg)
-    return jsonify({"status": "ok", "mensaje": msg, "paused": paused})
+        raise HTTPException(status_code=400, detail=msg)
+    return {"status": "ok", "mensaje": msg, "paused": payload.paused}
 
 
-@app.route("/api/suscripciones/desactivar", methods=["POST"])
-def api_deactivate_subscription():
-    require_write_access()
-    data = request.get_json(silent=True) or {}
-    email = str(data.get("email", "")).strip()
-    ok, msg = email_manager.deactivate(email)
+@app.post("/api/suscripciones/desactivar", dependencies=[Depends(require_write_access)])
+async def api_deactivate_subscription(payload: DeactivatePayload):
+    ok, msg = email_manager.deactivate(payload.email)
     if not ok:
-        abort(400, description=msg)
-    return jsonify({"status": "ok", "mensaje": msg})
+        raise HTTPException(status_code=400, detail=msg)
+    return {"status": "ok", "mensaje": msg}
 
 
-@app.route("/api/suscripciones/confirmar")
-def api_confirm_subscription():
-    token = request.args.get("token", "").strip()
-    ok, msg = email_manager.confirm_token(token)
-    return Response(
+@app.get("/api/suscripciones/confirmar", response_class=HTMLResponse)
+async def api_confirm_subscription(token: str = Query("")):
+    ok, msg = email_manager.confirm_token(token.strip())
+    html_out = (
         f"<!doctype html><html lang='es'><body style='font-family:sans-serif;background:#070b12;color:#f8fafc;padding:40px;text-align:center'>"
         f"<h2>{'Suscripción confirmada' if ok else 'Aviso'}</h2><p>{msg}</p>"
-        f"<p><a href='/' style='color:#f97316'>Volver a CONAF Fire Monitor</a></p></body></html>",
-        status=200 if ok else 400,
-        mimetype="text/html",
+        f"<p><a href='/' style='color:#f97316'>Volver a CONAF Fire Monitor</a></p></body></html>"
     )
+    return HTMLResponse(content=html_out, status_code=200 if ok else 400)
 
 
-@app.route("/api/suscripciones/baja")
-def api_unsubscribe_subscription():
-    token = request.args.get("token", "").strip()
-    ok, msg = email_manager.unsubscribe_token(token)
-    return Response(
+@app.get("/api/suscripciones/baja", response_class=HTMLResponse)
+async def api_unsubscribe_subscription(token: str = Query("")):
+    ok, msg = email_manager.unsubscribe_token(token.strip())
+    html_out = (
         f"<!doctype html><html lang='es'><body style='font-family:sans-serif;background:#070b12;color:#f8fafc;padding:40px;text-align:center'>"
         f"<h2>{'Suscripción cancelada' if ok else 'Aviso'}</h2><p>{msg}</p>"
-        f"<p><a href='/' style='color:#f97316'>Volver a CONAF Fire Monitor</a></p></body></html>",
-        status=200 if ok else 400,
-        mimetype="text/html",
+        f"<p><a href='/' style='color:#f97316'>Volver a CONAF Fire Monitor</a></p></body></html>"
     )
+    return HTMLResponse(content=html_out, status_code=200 if ok else 400)
 
 
 # ----------------------------------------------------------------------------- Arranque
@@ -410,14 +457,8 @@ def main() -> None:
             "El servidor se expone en %s SIN INCENDIOS_ADMIN_TOKEN. Define la variable para proteger /api/sync.",
             host,
         )
-    service.start_scheduler(SYNC_INTERVAL)
-    log.info("CONAF Fire Monitor en http://%s:%d (caché/sincronización cada %d s)", host, port, SYNC_INTERVAL)
-    try:
-        from waitress import serve
-        serve(app, host=host, port=port, threads=8, ident=None)
-    except ImportError:
-        log.warning("waitress no instalado; usando servidor Flask de desarrollo.")
-        app.run(host=host, port=port, debug=False)
+    log.info("CONAF Fire Monitor (FastAPI + Uvicorn ASGI) en http://%s:%d (caché cada %d s)", host, port, SYNC_INTERVAL)
+    uvicorn.run(app, host=host, port=port, server_header=False, log_level="info")
 
 
 if __name__ == "__main__":
