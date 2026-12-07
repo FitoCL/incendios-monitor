@@ -137,7 +137,7 @@ def safe_int(val: Any) -> int | None:
 
 
 def epoch_ms_to_chile(ms: Any) -> tuple[str | None, str | None]:
-    """Convierte epoch en milisegundos a (ISO8601, 'DD/MM/YYYY HH:MM:SS') en hora de Chile."""
+    """Convierte epoch UTC real en milisegundos (EditDate/CreationDate) a hora de Chile."""
     f = finite_float(ms)
     if f is None or f <= 0:
         return None, None
@@ -146,6 +146,18 @@ def epoch_ms_to_chile(ms: Any) -> tuple[str | None, str | None]:
         return dt.isoformat(), dt.strftime("%d/%m/%Y %H:%M:%S")
     except (OSError, OverflowError, ValueError):
         return None, None
+
+
+def arcgis_local_ms_to_chile(ms: Any) -> tuple[str | None, str | None, int | None]:
+    """CONAF incendios_base almacena hora local de Chile codificada como epoch UTC; interpreta directo en America/Santiago."""
+    f = finite_float(ms)
+    if f is None or f <= 0:
+        return None, None, None
+    try:
+        dt_cl = datetime.fromtimestamp(f / 1000.0, tz=timezone.utc).replace(tzinfo=None).replace(tzinfo=CHILE_TZ)
+        return dt_cl.isoformat(), dt_cl.strftime("%d/%m/%Y %H:%M:%S"), int(dt_cl.timestamp() * 1000)
+    except (OSError, OverflowError, ValueError):
+        return None, None, None
 
 
 def normalize_region_code(reg_id: Any = None, region_name: str | None = None) -> str:
@@ -311,9 +323,9 @@ class ConafClient:
             sup = finite_float(props.get("sup_total"))
             sup_ha = round(sup, 2) if sup is not None and sup >= 0 else 0.0
 
-            inicio_iso, inicio_cl = epoch_ms_to_chile(props.get("f_inicio"))
-            control_iso, control_cl = epoch_ms_to_chile(props.get("f_control"))
-            ext_iso, ext_cl = epoch_ms_to_chile(props.get("f_extincion"))
+            inicio_iso, inicio_cl, inicio_ms_cl = arcgis_local_ms_to_chile(props.get("f_inicio"))
+            control_iso, control_cl, _ = arcgis_local_ms_to_chile(props.get("f_control"))
+            ext_iso, ext_cl, _ = arcgis_local_ms_to_chile(props.get("f_extincion"))
 
             items.append({
                 "id": fire_id,
@@ -331,7 +343,7 @@ class ConafClient:
                 "comb_inicial": str(props.get("comb_inicial") or "").strip() or None,
                 "snaspe": str(props.get("snaspe") or "").strip() or None,
                 "num_reg": safe_int(props.get("num_reg")),
-                "f_inicio_ms": safe_int(props.get("f_inicio")),
+                "f_inicio_ms": inicio_ms_cl,
                 "f_inicio_iso": inicio_iso,
                 "f_inicio_cl": inicio_cl or "--",
                 "f_control_iso": control_iso,
