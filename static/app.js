@@ -567,8 +567,9 @@
     $("fp-high-risk").textContent = fp.high_risk_count ?? 0;
     $("fp-max-frp").textContent = fp.max_frp ?? 0;
     $("firms-pred-stamp").textContent = fp.is_stale
-      ? `Último dato FIRMS: ${fp.latest_date}`
+      ? `Sin MAP_KEY NASA FIRMS (respaldo CONAF: ${fp.latest_date})`
       : `NASA FIRMS NRT en línea · ${fp.latest_date}`;
+    $("firms-key-box")?.classList.toggle("hidden", !fp.is_stale);
     $("firms-pred-accent").className = `inspector-accent ${isCritical ? "accent-combate" : "accent-trayecto"}`;
 
     const list = $("firms-pred-list");
@@ -1079,6 +1080,20 @@
     });
     $("firms-pred-close")?.addEventListener("click", () => {
       $("modal-firms-pred").classList.add("hidden");
+    });
+    $("btn-save-firms-key")?.addEventListener("click", async () => {
+      const map_key = $("firms-key-input")?.value?.trim() || "";
+      if (map_key.length < 16) return showToast("Ingresa una MAP_KEY válida de NASA FIRMS.");
+      const r = await fetch("/api/config/firms-key", {
+        method: "POST",
+        headers: { "X-CSRF-Token": CSRF_TOKEN, "Content-Type": "application/json" },
+        body: JSON.stringify({ map_key }),
+      });
+      const d = await r.json();
+      showToast(d.mensaje || d.error || "Error guardando MAP_KEY");
+      if (r.ok) {
+        setTimeout(refreshAll, 3500);
+      }
     });
 
     // Layer toggles

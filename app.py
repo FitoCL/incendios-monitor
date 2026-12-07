@@ -180,6 +180,10 @@ class DeactivatePayload(BaseModel):
     email: str = Field(..., min_length=3, max_length=120)
 
 
+class FirmsKeyPayload(BaseModel):
+    map_key: str = Field(..., min_length=16, max_length=64)
+
+
 # ----------------------------------------------------------------------------- Vistas y API
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
@@ -372,6 +376,19 @@ async def api_sync():
         content={"status": "ok" if ok else "rechazado", "mensaje": msg},
         status_code=202 if ok else 429,
     )
+
+
+@app.post("/api/config/firms-key", dependencies=[Depends(require_write_access)])
+async def api_set_firms_key(payload: FirmsKeyPayload):
+    key = payload.map_key.strip()
+    if not re.match(r"^[A-Za-z0-9_-]{16,64}$", key):
+        raise HTTPException(status_code=400, detail="Formato de MAP_KEY inválido.")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    key_path = os.path.join(DATA_DIR, ".firms_key")
+    with open(key_path, "w", encoding="utf-8") as f:
+        f.write(key + "\n")
+    ok, msg = service.request_manual_sync()
+    return {"status": "ok", "mensaje": "MAP_KEY NASA FIRMS guardada. Sincronizando focos en tiempo real...", "sync": ok}
 
 
 @app.get("/api/umbrales")

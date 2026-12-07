@@ -408,6 +408,16 @@
         <div class="fp-kpi"><strong id="fp-high-risk">--</strong><span>Zonas riesgo &ge;70%</span></div>
         <div class="fp-kpi"><strong id="fp-max-frp">--</strong><span>FRP máx (MW)</span></div>
       </div>
+      <div id="firms-key-box" class="hidden" style="margin:6px 18px;padding:10px 12px;border-radius:8px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.45);font-size:0.76rem;">
+        <div style="color:#fde68a;margin-bottom:6px;">
+          <strong>Focos 2025 (respaldo CONAF):</strong> Para activar focos satelitales <strong>en tiempo real</strong> en este equipo, ingresa tu <code>MAP_KEY</code> gratuita de
+          <a href="https://firms.modaps.eosdis.nasa.gov/api/map_key/" target="_blank" rel="noopener" style="color:#38bdf8;">NASA FIRMS</a>:
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input type="text" id="firms-key-input" class="search-input" style="padding-left:10px;" placeholder="Pega tu MAP_KEY (32 caracteres)" maxlength="64">
+          <button id="btn-save-firms-key" class="btn btn-primary" type="button" style="white-space:nowrap;">Guardar y activar</button>
+        </div>
+      </div>
       <div id="firms-pred-list" class="sources-hud-list"></div>
     </div>
   </div>
@@ -509,6 +519,6 @@
   </div>
 
   <script src="{{ url_for('static', filename='vendor/leaflet/leaflet.js', v='1') }}"></script>
-  <script src="{{ url_for('static', filename='app.js', v='30') }}"></script>
+  <script src="{{ url_for('static', filename='app.js', v='31') }}"></script>
 </body>
 </html>
